@@ -49,6 +49,10 @@ export interface OrderItem {
   created_at: string;
   upi_ref?: string;
   invoice_no?: string;
+  payment_provider?: string;
+  youpi_payment_id?: string;
+  settlement_state?: string;
+  last_webhook_event?: string;
   razorpay_order_id?: string;
   razorpay_payment_id?: string;
 }

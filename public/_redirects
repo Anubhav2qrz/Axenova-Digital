@@ -1,1 +1,4 @@
-/*    /index.html   200
+/api/youpi/create-payment  /.netlify/functions/youpi-create-payment  200
+/api/youpi/webhook         /.netlify/functions/youpi-webhook         200
+/api/youpi/status          /.netlify/functions/youpi-payment-status  200
+/*                         /index.html                               200

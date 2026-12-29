@@ -21,7 +21,7 @@ const siteTypes = [
 
 const addonOptions: AddonOption[] = [
   { id: "cms", label: "Admin CMS Dashboard", price: 1500, description: "Manage content & products easily" },
-  { id: "payment", label: "Payment Gateway", price: 1000, description: "UPI, Razorpay, Cards integration" },
+  { id: "payment", label: "Payment Gateway", price: 1000, description: "YouPI-PG zero-fee UPI & COD integration" },
   { id: "speed", label: "Speed Optimization (90+)", price: 800, description: "Instant load times & PageSpeed boost" },
   { id: "seo", label: "Advanced SEO & Meta Setup", price: 1200, description: "Rank higher on Google search results" },
   { id: "express", label: "Express 48-Hour Delivery", price: 1500, description: "Priority fast-track build" },

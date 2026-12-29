@@ -748,7 +748,7 @@ const AdminPage = () => {
           <div className="space-y-6 animate-fade-in">
             <div className="flex items-center justify-between">
               <p className="text-xs text-muted-foreground">
-                Showing all submitted client orders from Razorpay and lead forms
+                Showing all submitted client orders from YouPI-PG, direct UPI, and lead forms
               </p>
               <Button
                 variant="hero-outline"
@@ -808,6 +808,19 @@ const AdminPage = () => {
                               ) : (
                                 <span className="text-[10px] text-muted-foreground italic">No UTR submitted</span>
                               )}
+                              {o.youpi_payment_id && (
+                                <span
+                                  className="text-[10px] font-mono text-primary/80 block mt-1 truncate max-w-[160px]"
+                                  title={`YouPI Session: ${o.youpi_payment_id}`}
+                                >
+                                  YouPI: {o.youpi_payment_id.slice(0, 8)}…
+                                </span>
+                              )}
+                              {o.settlement_state && (
+                                <span className="inline-block text-[9px] font-bold uppercase tracking-wider px-1.5 py-0.5 mt-1 rounded bg-primary/10 text-primary border border-primary/20">
+                                  {o.settlement_state}
+                                </span>
+                              )}
                             </td>
                             <td className="p-4">
                               <p className="font-bold text-sm text-foreground">{o.name || "Anonymous"}</p>
@@ -829,13 +842,21 @@ const AdminPage = () => {
                                   <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-400 bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded-full">
                                     <CheckCircle2 size={12} /> Verified &amp; Paid
                                   </span>
+                                ) : o.status === "observed_success" ? (
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-sky-400 bg-sky-500/15 border border-sky-500/30 px-2 py-0.5 rounded-full">
+                                    <Clock size={12} /> Alert Observed (Reconcile)
+                                  </span>
+                                ) : o.status === "cod_placed" ? (
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-400 bg-indigo-500/15 border border-indigo-500/30 px-2 py-0.5 rounded-full">
+                                    <CheckCircle size={12} /> COD Placed
+                                  </span>
                                 ) : o.status === "payment_submitted" ? (
                                   <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-400 bg-amber-500/15 border border-amber-500/30 px-2 py-0.5 rounded-full animate-pulse">
                                     <Clock size={12} /> Verification Pending
                                   </span>
-                                ) : o.status === "cancelled" ? (
+                                ) : o.status === "cancelled" || o.status === "failed" || o.status === "expired" ? (
                                   <span className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-400 bg-rose-500/15 border border-rose-500/30 px-2 py-0.5 rounded-full">
-                                    <XCircle size={12} /> Cancelled / Fake
+                                    <XCircle size={12} /> {o.status === "failed" ? "Failed" : o.status === "expired" ? "Expired" : "Cancelled / Fake"}
                                   </span>
                                 ) : (
                                   <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-muted-foreground bg-secondary px-2 py-0.5 rounded-full">
@@ -849,10 +870,14 @@ const AdminPage = () => {
                                   className="h-7 w-full rounded-md bg-secondary/80 border border-border/60 px-1.5 text-[11px] font-medium text-muted-foreground block"
                                 >
                                   <option value="pending_payment">Draft / Pending</option>
+                                  <option value="observed_success">Alert Observed (Reconcile)</option>
                                   <option value="payment_submitted">Payment Submitted</option>
+                                  <option value="cod_placed">COD Placed</option>
                                   <option value="verified">✅ Verified &amp; Paid</option>
                                   <option value="in_progress">🚧 In Progress</option>
                                   <option value="completed">🎉 Completed</option>
+                                  <option value="failed">Failed</option>
+                                  <option value="expired">Expired</option>
                                   <option value="cancelled">❌ Cancelled / Fake</option>
                                 </select>
                               </div>

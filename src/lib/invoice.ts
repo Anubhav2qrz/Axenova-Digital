@@ -117,10 +117,18 @@ export const downloadInvoicePDF = (invoice: InvoiceData) => {
   doc.text(`UPI Ref / UTR: ${invoice.upiRef || "Pending Verification"}`, col2X + 5, y + 21);
 
   const isVerified = invoice.status === "verified" || invoice.status === "paid";
+  const isCod = invoice.status === "cod_placed";
+  const isObserved = invoice.status === "observed_success";
   doc.setFont("helvetica", "bold");
   if (isVerified) {
     doc.setTextColor(22, 163, 74); // green-600
     doc.text("Status: Verified & Confirmed [PAID]", col2X + 5, y + 29);
+  } else if (isCod) {
+    doc.setTextColor(79, 70, 229); // indigo-600
+    doc.text("Status: Cash on Delivery [ORDER PLACED]", col2X + 5, y + 29);
+  } else if (isObserved) {
+    doc.setTextColor(2, 132, 199); // sky-600
+    doc.text("Status: Alert Observed (Reconciling)", col2X + 5, y + 29);
   } else {
     doc.setTextColor(202, 138, 4); // yellow-600
     doc.text("Status: Payment Submitted (Verifying)", col2X + 5, y + 29);
@@ -694,11 +702,11 @@ export const openPrintableInvoice = (invoice: InvoiceData) => {
       <div class="info-box">
         <div class="info-box-title">Payment &amp; Status</div>
         <div class="info-box-content">
-          <p>Payment Method: <strong>Direct UPI Transfer</strong></p>
+          <p>Payment Method: <strong>${invoice.status === "cod_placed" ? "Cash on Delivery (YouPI-PG)" : "UPI / YouPI-PG"}</strong></p>
           <p>UPI Ref / UTR: <span class="meta-value">${invoice.upiRef || "Pending Verification"}</span></p>
           <p style="margin-top: 8px;">
             <span class="badge ${invoice.status === "verified" || invoice.status === "paid" ? "badge-success" : "badge-pending"}">
-              ${invoice.status === "verified" || invoice.status === "paid" ? "● Payment Verified" : "● Payment Submitted (Verifying)"}
+              ${invoice.status === "verified" || invoice.status === "paid" ? "● Payment Verified" : invoice.status === "cod_placed" ? "● COD Order Placed" : invoice.status === "observed_success" ? "● Alert Observed (Reconciling)" : "● Payment Submitted (Verifying)"}
             </span>
           </p>
         </div>

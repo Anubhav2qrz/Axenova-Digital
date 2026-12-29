@@ -90,7 +90,7 @@ const stats = [
 const techBadges = [
   { label: "React", emoji: "⚛️", delay: "0s", x: "8%", y: "25%" },
   { label: "TailwindCSS", emoji: "🎨", delay: "0.8s", x: "85%", y: "20%" },
-  { label: "Razorpay", emoji: "💳", delay: "1.6s", x: "10%", y: "72%" },
+  { label: "YouPI-PG", emoji: "💳", delay: "1.6s", x: "10%", y: "72%" },
   { label: "Supabase", emoji: "🔥", delay: "2.4s", x: "82%", y: "68%" },
 ];
 
@@ -193,7 +193,7 @@ const HeroSection = () => {
 
         {/* Trust badges */}
         <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-3 mt-6 sm:mt-8 animate-fade-in" style={{ animationDelay: "0.35s" }}>
-          {["⚡ 3–7 Day Delivery", "🔒 100% Code Ownership", "💳 Razorpay Secure Pay"].map((badge) => (
+          {["⚡ 3–7 Day Delivery", "🔒 100% Code Ownership", "💳 0% Fee UPI Checkout"].map((badge) => (
             <span key={badge} className="badge-pill text-[11px] sm:text-xs py-1 px-2.5">{badge}</span>
           ))}
         </div>

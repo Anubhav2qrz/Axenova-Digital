@@ -44,8 +44,13 @@ CREATE TABLE IF NOT EXISTS public.orders (
   order_id text UNIQUE,                        -- Friendly client-facing ID e.g. AXN-20250815-7492
   invoice_no text,
   upi_ref text,                                -- 12-digit UPI Reference / UTR Number
-  razorpay_order_id text,
-  razorpay_payment_id text,
+  payment_provider text DEFAULT 'youpi',       -- 'youpi' or 'direct_upi'
+  youpi_payment_id text,                       -- YouPI-PG session UUID
+  settlement_state text,                       -- 'NOT_RECONCILED' | 'MANUAL_REVIEW' | 'RECONCILED' | 'NOT_BANK_SETTLEMENT'
+  last_webhook_event text,                     -- Latest YouPI-PG webhook event received
+  last_webhook_delivery_id text,               -- For webhook retry deduplication
+  razorpay_order_id text,                      -- Legacy column kept for backward compatibility
+  razorpay_payment_id text,                    -- Legacy column kept for backward compatibility
   plan text NOT NULL,
   amount numeric NOT NULL,
   name text NOT NULL,
@@ -60,6 +65,11 @@ CREATE TABLE IF NOT EXISTS public.orders (
 -- ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS order_id text UNIQUE;
 -- ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS upi_ref text;
 -- ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS invoice_no text;
+-- ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS payment_provider text DEFAULT 'youpi';
+-- ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS youpi_payment_id text;
+-- ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS settlement_state text;
+-- ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS last_webhook_event text;
+-- ALTER TABLE public.orders ADD COLUMN IF NOT EXISTS last_webhook_delivery_id text;
 
 -- DISABLE RLS on all 4 tables so client operations succeed without permission errors
 ALTER TABLE public.reviews DISABLE ROW LEVEL SECURITY;

@@ -40,7 +40,7 @@ const faqs: FAQItem[] = [
   {
     category: "Pricing",
     question: "What payment methods do you accept?",
-    answer: "We accept UPI (Google Pay, PhonePe, Paytm), Razorpay Credit/Debit cards, Net Banking, and Bank Transfer. All payments are backed by an official invoice.",
+    answer: "We accept instant UPI (Google Pay, PhonePe, Paytm, BHIM) via our zero-fee YouPI-PG checkout, as well as direct UPI transfer. All payments are backed by an official invoice.",
   },
   {
     category: "Technical",
