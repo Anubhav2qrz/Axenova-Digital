@@ -1,14 +1,12 @@
-import { useState, useRef } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
 import { CONTACT_INFO, getWhatsAppLink } from "@/config/contact";
-import { YOUPI_CONFIG, type YoupiPaymentMethod } from "@/config/youpi";
 import {
   Dialog,
   DialogContent,
-  DialogHeader,
   DialogTitle,
   DialogDescription,
 } from "@/components/ui/dialog";
@@ -31,7 +29,10 @@ import {
   FileText,
   Zap,
   Banknote,
-  AlertTriangle,
+  Lock,
+  Radio,
+  BadgeCheck,
+  X,
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import {
@@ -42,12 +43,6 @@ import {
   openPrintableInvoice,
   type InvoiceData,
 } from "@/lib/invoice";
-import {
-  createYoupiPaymentSession,
-  openYoupiCheckout,
-  fetchYoupiPaymentStatus,
-  type YoupiPaymentResult,
-} from "@/lib/youpi";
 
 interface OrderDialogProps {
   open: boolean;
@@ -55,7 +50,9 @@ interface OrderDialogProps {
   plan: { name: string; price: string; amount: number } | null;
 }
 
-type PaymentMode = "youpi" | "manual_upi";
+type PaymentMethodChoice = "UPI" | "COD";
+
+const ACTIVE_WINDOW_SECONDS = 5 * 60; // 5-minute checkout countdown
 
 const generateOrderId = () => {
   const date = new Date();
@@ -64,24 +61,28 @@ const generateOrderId = () => {
   return `AXN-${dateStr}-${rand}`;
 };
 
+const formatCountdown = (totalSeconds: number) => {
+  const safe = Math.max(0, totalSeconds);
+  const m = String(Math.floor(safe / 60)).padStart(2, "0");
+  const s = String(safe % 60).padStart(2, "0");
+  return `${m}:${s}`;
+};
+
 const OrderDialog = ({ open, onOpenChange, plan }: OrderDialogProps) => {
   const { toast } = useToast();
   const [step, setStep] = useState<"form" | "payment" | "confirmed">("form");
-  const [paymentMode, setPaymentMode] = useState<PaymentMode>("youpi");
-  const [youpiMethod, setYoupiMethod] = useState<YoupiPaymentMethod>(YOUPI_CONFIG.defaultMethod);
+  const [methodChoice, setMethodChoice] = useState<PaymentMethodChoice>("UPI");
   const [loading, setLoading] = useState(false);
-  const [launchingYoupi, setLaunchingYoupi] = useState(false);
-  const [youpiModalOpen, setYoupiModalOpen] = useState(false);
-  const [youpiCheckoutUrl, setYoupiCheckoutUrl] = useState<string>("");
-  const [youpiPaymentId, setYoupiPaymentId] = useState<string>("");
-  const [youpiConfigured, setYoupiConfigured] = useState<boolean | null>(null);
-  const [youpiStatusMessage, setYoupiStatusMessage] = useState<string>("");
   const [outcomeStatus, setOutcomeStatus] = useState<string>("payment_submitted");
+  const [statusMessage, setStatusMessage] = useState<string>("");
   const [currentOrderId, setCurrentOrderId] = useState<string>("");
   const [currentInvoiceNo, setCurrentInvoiceNo] = useState<string>("");
   const [copiedUpi, setCopiedUpi] = useState(false);
   const [copiedId, setCopiedId] = useState(false);
   const [utrNumber, setUtrNumber] = useState("");
+  const [utrError, setUtrError] = useState("");
+  const [secondsLeft, setSecondsLeft] = useState(ACTIVE_WINDOW_SECONDS);
+  const [liveObserverState, setLiveObserverState] = useState<"listening" | "observed" | "verified">("listening");
   const [form, setForm] = useState({
     name: "",
     email: "",
@@ -89,8 +90,59 @@ const OrderDialog = ({ open, onOpenChange, plan }: OrderDialogProps) => {
     requirements: "",
   });
 
-  // Track whether YouPI callback already moved us to "confirmed" so onClose doesn't override state
-  const handledOutcomeRef = useRef(false);
+  const pollTimerRef = useRef<number | null>(null);
+
+  // Live 5-minute countdown during the UPI payment step
+  useEffect(() => {
+    if (!open || step !== "payment") return;
+    setSecondsLeft(ACTIVE_WINDOW_SECONDS);
+    const interval = window.setInterval(() => {
+      setSecondsLeft((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [open, step]);
+
+  // Live 24/7 serverless status polling (detects Gmail/SMS observer alerts or admin approval automatically)
+  useEffect(() => {
+    if (!open || !currentOrderId || (step !== "payment" && step !== "confirmed")) return;
+    if (outcomeStatus === "verified" || outcomeStatus === "paid") return;
+
+    const poll = async () => {
+      try {
+        const res = await fetch(`/api/upi/order-status?orderId=${encodeURIComponent(currentOrderId)}`);
+        if (!res.ok) return;
+        const data = (await res.json()) as { status?: string; settlementState?: string };
+        const st = String(data.status || "").toLowerCase();
+
+        if (st === "verified" || st === "paid") {
+          setLiveObserverState("verified");
+          setOutcomeStatus("verified");
+          setStatusMessage("Payment verified against bank records! Your official Tax Invoice is ready.");
+          if (step === "payment") setStep("confirmed");
+        } else if (st === "observed_success") {
+          setLiveObserverState("observed");
+          setOutcomeStatus("observed_success");
+          setStatusMessage(
+            "Payment alert automatically detected! Our team will complete final reconciliation against bank records."
+          );
+          if (step === "payment") {
+            setStep("confirmed");
+            toast({
+              title: "Payment Alert Detected!",
+              description: `Order ${currentOrderId} matched an incoming UPI credit alert.`,
+            });
+          }
+        }
+      } catch {
+        // Silent retry on next interval
+      }
+    };
+
+    pollTimerRef.current = window.setInterval(poll, 4500);
+    return () => {
+      if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
+    };
+  }, [open, currentOrderId, step, outcomeStatus, toast]);
 
   const handleChange = (field: string, value: string) => {
     setForm((prev) => ({ ...prev, [field]: value }));
@@ -106,187 +158,21 @@ const OrderDialog = ({ open, onOpenChange, plan }: OrderDialogProps) => {
     return null;
   };
 
-  const handleYoupiOutcome = async (result: YoupiPaymentResult, orderId: string, invoiceNo: string) => {
-    if (!plan) return;
-    const refUtr = (result.utr || "").trim();
-    if (refUtr) setUtrNumber(refUtr);
+  const buildInvoiceData = (status: string, ref?: string): InvoiceData => ({
+    invoiceNo: currentInvoiceNo || generateInvoiceNumber(currentOrderId),
+    orderId: currentOrderId,
+    date: new Date().toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }),
+    customerName: form.name.trim(),
+    customerEmail: form.email.trim(),
+    customerPhone: form.phone.trim(),
+    planName: plan?.name || "Custom",
+    amount: plan?.amount || 0,
+    upiRef: ref || utrNumber.trim() || (status === "cod_placed" ? "COD / Pay Later" : "Pending"),
+    status,
+    requirements: form.requirements.trim(),
+  });
 
-    let uiStatus = "payment_submitted";
-    let statusBanner = "Payment reference submitted and awaiting bank verification.";
-
-    if (result.status === "RECONCILED") {
-      // Final bank statement match is still confirmed server-side via signed webhook
-      uiStatus = "observed_success";
-      statusBanner =
-        "YouPI-PG reported this payment as reconciled. Your order status will sync automatically via our verified server webhook.";
-    } else if (result.status === "OBSERVED_SUCCESS") {
-      uiStatus = "observed_success";
-      statusBanner =
-        "Payment alert detected by YouPI-PG! Our team will finalize verification against bank records (not yet statement-reconciled).";
-    } else if (result.status === "MANUAL_REVIEW") {
-      uiStatus = "payment_submitted";
-      statusBanner =
-        "Your UTR / payment claim has been submitted for manual bank review. Our team will verify and send your official Tax Invoice.";
-    } else if (result.status === "SUCCESS" && (result.payment_mode === "COD" || youpiMethod === "COD")) {
-      uiStatus = "cod_placed";
-      statusBanner =
-        "Your Cash on Delivery (COD) order has been placed! Our team will contact you shortly to confirm and kick off your project.";
-    } else if (result.status === "SUCCESS") {
-      // Defensive: never treat client-side UPI SUCCESS as settled
-      uiStatus = "observed_success";
-      statusBanner =
-        "Payment response received. Verification is finalized strictly via our server webhook and bank records.";
-    }
-
-    handledOutcomeRef.current = true;
-    setOutcomeStatus(uiStatus);
-    setYoupiStatusMessage(statusBanner);
-    setYoupiModalOpen(false);
-    setStep("confirmed");
-
-    // Dispatch notification emails (UI confirmation; authoritative status updates come from webhook)
-    const invData: InvoiceData = {
-      invoiceNo,
-      orderId,
-      date: new Date().toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }),
-      customerName: form.name.trim(),
-      customerEmail: form.email.trim(),
-      customerPhone: form.phone.trim(),
-      planName: plan.name,
-      amount: plan.amount,
-      upiRef: refUtr || result.payment_mode || "YouPI-PG",
-      status: uiStatus,
-      requirements: form.requirements.trim(),
-    };
-
-    sendInvoiceEmail(invData).catch((e) => console.error("Client invoice email error:", e));
-    sendAdminOrderAlert(invData).catch((e) => console.error("Admin alert error:", e));
-
-    toast({
-      title: uiStatus === "cod_placed" ? "COD Order Placed!" : "Payment Session Updated",
-      description: statusBanner,
-    });
-  };
-
-  const launchYoupiSession = async (
-    orderId: string,
-    invoiceNo: string,
-    method: YoupiPaymentMethod = youpiMethod
-  ) => {
-    if (!plan) return false;
-    setLaunchingYoupi(true);
-    handledOutcomeRef.current = false;
-
-    const session = await createYoupiPaymentSession({
-      orderId,
-      amount: plan.amount,
-      planName: plan.name,
-      method,
-      customer: {
-        name: form.name.trim(),
-        email: form.email.trim(),
-        phone: form.phone.trim(),
-      },
-      requirements: form.requirements.trim(),
-    });
-
-    setLaunchingYoupi(false);
-
-    if (!session.configured || !session.checkoutUrl) {
-      setYoupiConfigured(Boolean(session.configured));
-      setPaymentMode("manual_upi");
-      if (session.error && session.configured) {
-        toast({
-          title: "YouPI-PG Checkout Unavailable",
-          description: `${session.error} You can still pay using Direct UPI QR below.`,
-          variant: "destructive",
-        });
-      }
-      return false;
-    }
-
-    setYoupiConfigured(true);
-    setYoupiCheckoutUrl(session.checkoutUrl);
-    setYoupiPaymentId(session.paymentId || "");
-    setPaymentMode("youpi");
-
-    // Open responsive YouPI-PG modal iframe via official youpi.js SDK
-    setYoupiModalOpen(true);
-    const opened = await openYoupiCheckout({
-      checkoutUrl: session.checkoutUrl,
-      paymentId: session.paymentId,
-      orderId,
-      amount: plan.amount,
-      name: "Axenova Digital",
-      description: `${plan.name} Plan Website Package`,
-      customer: {
-        name: form.name.trim(),
-        email: form.email.trim(),
-        phone: form.phone.trim(),
-      },
-      handler: (result) => {
-        void handleYoupiOutcome(result, orderId, invoiceNo);
-      },
-      onSuccess: (result) => {
-        if (!handledOutcomeRef.current) {
-          void handleYoupiOutcome(result, orderId, invoiceNo);
-        }
-      },
-      onFailed: (result) => {
-        setYoupiModalOpen(false);
-        toast({
-          title: "Payment Failed",
-          description: result.reason || "The payment verification window ended without a match. You can retry below.",
-          variant: "destructive",
-        });
-      },
-      onSuspicious: (result) => {
-        handledOutcomeRef.current = true;
-        setYoupiModalOpen(false);
-        setOutcomeStatus("payment_submitted");
-        setYoupiStatusMessage(
-          `Your session (${result.order_id || orderId}) has been placed under security review. Please contact us on WhatsApp if money was deducted.`
-        );
-        setStep("confirmed");
-        toast({
-          title: "Payment Under Review",
-          description: "Our team will manually verify this transaction against bank records.",
-        });
-      },
-      onExpired: () => {
-        setYoupiModalOpen(false);
-        toast({
-          title: "Checkout Session Expired",
-          description: "Please re-open YouPI-PG checkout to start a fresh payment window.",
-          variant: "destructive",
-        });
-      },
-      onCancelled: () => {
-        setYoupiModalOpen(false);
-        if (!handledOutcomeRef.current) {
-          toast({
-            title: "Checkout Closed",
-            description: "You can re-open YouPI-PG checkout or pay via Direct UPI QR anytime.",
-          });
-        }
-      },
-      onClose: () => {
-        setYoupiModalOpen(false);
-      },
-    });
-
-    if (!opened) {
-      setYoupiModalOpen(false);
-      toast({
-        title: "Use Hosted YouPI-PG Checkout",
-        description: "Tap 'Open YouPI-PG Checkout' below to complete payment in a secure tab.",
-      });
-    }
-
-    return true;
-  };
-
-  const handleProceedToPayment = async (e: React.FormEvent) => {
+  const handleProceed = async (e: React.FormEvent) => {
     e.preventDefault();
     const error = validateForm();
     if (error) {
@@ -301,10 +187,10 @@ const OrderDialog = ({ open, onOpenChange, plan }: OrderDialogProps) => {
     const invoiceNo = generateInvoiceNumber(friendlyOrderId);
     setCurrentOrderId(friendlyOrderId);
     setCurrentInvoiceNo(invoiceNo);
-    setYoupiCheckoutUrl("");
-    setYoupiPaymentId("");
-    setYoupiStatusMessage("");
-    setOutcomeStatus("payment_submitted");
+    setUtrError("");
+    setLiveObserverState("listening");
+
+    const initialStatus = methodChoice === "COD" ? "cod_placed" : "pending_payment";
 
     try {
       const orderEntry = {
@@ -316,122 +202,152 @@ const OrderDialog = ({ open, onOpenChange, plan }: OrderDialogProps) => {
         email: form.email.trim(),
         phone: form.phone.trim(),
         requirements: form.requirements.trim(),
-        status: "pending_payment",
+        payment_provider: "serverless_upi",
+        settlement_state: methodChoice === "COD" ? "NOT_BANK_SETTLEMENT" : "NOT_RECONCILED",
+        status: initialStatus,
       };
 
-      // 1. Register order in Supabase (retry without optional YouPI columns if schema not migrated yet)
       const { error: insertErr } = await supabase.from("orders").insert([orderEntry]);
       if (insertErr) {
-        const { invoice_no: _inv, ...legacyEntry } = orderEntry;
-        await supabase.from("orders").insert([legacyEntry]);
-      }
-    } catch (err) {
-      console.warn("Initial order register:", err);
-    } finally {
-      setLoading(false);
-      setStep("payment");
-    }
-
-    // Attempt to launch YouPI-PG automatically; gracefully falls back to Direct UPI QR if not configured
-    await launchYoupiSession(friendlyOrderId, invoiceNo, youpiMethod);
-  };
-
-  const handleRefreshYoupiStatus = async () => {
-    if (!youpiPaymentId) return;
-    setLoading(true);
-    const status = await fetchYoupiPaymentStatus(youpiPaymentId);
-    setLoading(false);
-    if (!status) {
-      toast({ title: "Could not fetch status", description: "Try again in a moment.", variant: "destructive" });
-      return;
-    }
-    toast({
-      title: `Gateway Status: ${status.status || "PENDING"}`,
-      description: status.settlementState
-        ? `Settlement state: ${status.settlementState}`
-        : "Waiting for payment confirmation.",
-    });
-  };
-
-  const handleVerifyAndSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanUtr = utrNumber.trim();
-    if (!cleanUtr || cleanUtr.length < 8) {
-      toast({
-        title: "Please enter a valid UPI Reference / UTR Number",
-        description: "Usually 12 digits (found on Google Pay, PhonePe, Paytm, BHIM receipt)",
-        variant: "destructive",
-      });
-      return;
-    }
-
-    if (!plan) return;
-
-    setLoading(true);
-
-    try {
-      const orderInvoiceData: InvoiceData = {
-        invoiceNo: currentInvoiceNo || generateInvoiceNumber(currentOrderId),
-        orderId: currentOrderId,
-        date: new Date().toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }),
-        customerName: form.name.trim(),
-        customerEmail: form.email.trim(),
-        customerPhone: form.phone.trim(),
-        planName: plan.name,
-        amount: plan.amount,
-        upiRef: cleanUtr,
-        status: "payment_submitted",
-        requirements: form.requirements.trim(),
-      };
-
-      const reqWithUtr = form.requirements.trim()
-        ? `[UTR: ${cleanUtr}] ${form.requirements.trim()}`
-        : `[UTR: ${cleanUtr}]`;
-
-      // 1. Update order in Supabase with UTR & status (fallback if new columns not yet migrated)
-      let updateRes = await supabase
-        .from("orders")
-        .update({
-          upi_ref: cleanUtr,
-          razorpay_payment_id: cleanUtr,
-          payment_provider: "direct_upi",
-          requirements: reqWithUtr,
-          status: "payment_submitted",
-        })
-        .eq("order_id", currentOrderId)
-        .select();
-
-      if (updateRes.error) {
-        updateRes = await supabase
-          .from("orders")
-          .update({
-            razorpay_payment_id: cleanUtr,
-            requirements: reqWithUtr,
-            status: "payment_submitted",
-          })
-          .eq("order_id", currentOrderId)
-          .select();
-      }
-
-      // 2. If record was not in Supabase yet, insert immediately
-      if (!updateRes.data || updateRes.data.length === 0) {
-        const { error: fallbackInsertErr } = await supabase.from("orders").insert([
+        await supabase.from("orders").insert([
           {
-            order_id: currentOrderId,
-            invoice_no: orderInvoiceData.invoiceNo,
+            order_id: friendlyOrderId,
             plan: plan.name,
             amount: plan.amount,
             name: form.name.trim(),
             email: form.email.trim(),
             phone: form.phone.trim(),
-            requirements: reqWithUtr,
-            upi_ref: cleanUtr,
-            razorpay_payment_id: cleanUtr,
-            payment_provider: "direct_upi",
-            status: "payment_submitted",
+            requirements: form.requirements.trim(),
+            status: initialStatus,
           },
         ]);
-        if (fallbackInsertErr) {
+      }
+
+      if (methodChoice === "COD") {
+        setOutcomeStatus("cod_placed");
+        setStatusMessage(
+          `Your Pay Later / COD request for the ${plan.name} Plan is registered. Our team will contact you shortly on ${form.phone.trim()} to confirm and start.`
+        );
+        const invData: InvoiceData = {
+          invoiceNo,
+          orderId: friendlyOrderId,
+          date: new Date().toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }),
+          customerName: form.name.trim(),
+          customerEmail: form.email.trim(),
+          customerPhone: form.phone.trim(),
+          planName: plan.name,
+          amount: plan.amount,
+          upiRef: "COD / Pay Later",
+          status: "cod_placed",
+          requirements: form.requirements.trim(),
+        };
+        sendInvoiceEmail(invData).catch(() => {});
+        sendAdminOrderAlert(invData).catch(() => {});
+        setStep("confirmed");
+        toast({ title: "Order Request Placed!", description: `Order ${friendlyOrderId} saved.` });
+      } else {
+        setOutcomeStatus("pending_payment");
+        setStatusMessage("");
+        setStep("payment");
+      }
+    } catch (err) {
+      console.warn("Order register notice:", err);
+      if (methodChoice === "COD") {
+        setOutcomeStatus("cod_placed");
+        setStep("confirmed");
+      } else {
+        setStep("payment");
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSubmitUtr = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanUtr = utrNumber.trim().replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+    setUtrError("");
+
+    if (cleanUtr.length < 8) {
+      const msg = "Enter a valid UPI Reference / UTR Number (usually 12 digits).";
+      setUtrError(msg);
+      toast({ title: msg, variant: "destructive" });
+      return;
+    }
+    if (!plan) return;
+
+    setLoading(true);
+
+    try {
+      // 1. Primary path: serverless Netlify function with duplicate-UTR protection
+      let savedViaApi = false;
+      try {
+        const apiRes = await fetch("/api/upi/submit-utr", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            orderId: currentOrderId,
+            invoiceNo: currentInvoiceNo,
+            utr: cleanUtr,
+            planName: plan.name,
+            amount: plan.amount,
+            name: form.name.trim(),
+            email: form.email.trim(),
+            phone: form.phone.trim(),
+            requirements: form.requirements.trim(),
+          }),
+        });
+
+        const ct = apiRes.headers.get("content-type") || "";
+        if (ct.includes("application/json")) {
+          const data = await apiRes.json();
+          if (apiRes.status === 409 && data.code === "DUPLICATE_UTR") {
+            setUtrError(data.error);
+            toast({ title: "Duplicate UTR Detected", description: data.error, variant: "destructive" });
+            setLoading(false);
+            return;
+          }
+          if (apiRes.ok) {
+            savedViaApi = true;
+            setOutcomeStatus(data.status || "payment_submitted");
+          }
+        }
+      } catch {
+        // Fallback directly to Supabase if running locally without Netlify dev server
+      }
+
+      // 2. Local dev fallback: direct Supabase update
+      if (!savedViaApi) {
+        const reqWithUtr = form.requirements.trim()
+          ? `[UTR: ${cleanUtr}] ${form.requirements.trim()}`
+          : `[UTR: ${cleanUtr}]`;
+
+        let updateRes = await supabase
+          .from("orders")
+          .update({
+            upi_ref: cleanUtr,
+            razorpay_payment_id: cleanUtr,
+            payment_provider: "serverless_upi",
+            requirements: reqWithUtr,
+            status: "payment_submitted",
+            settlement_state: "MANUAL_REVIEW",
+          })
+          .eq("order_id", currentOrderId)
+          .select();
+
+        if (updateRes.error) {
+          updateRes = await supabase
+            .from("orders")
+            .update({
+              razorpay_payment_id: cleanUtr,
+              requirements: reqWithUtr,
+              status: "payment_submitted",
+            })
+            .eq("order_id", currentOrderId)
+            .select();
+        }
+
+        if (!updateRes.data || updateRes.data.length === 0) {
           await supabase.from("orders").insert([
             {
               order_id: currentOrderId,
@@ -446,24 +362,26 @@ const OrderDialog = ({ open, onOpenChange, plan }: OrderDialogProps) => {
             },
           ]);
         }
+
+        setOutcomeStatus("payment_submitted");
       }
 
-      // 3. Dispatch instant confirmation email to Client and alert email to Admin
-      sendInvoiceEmail(orderInvoiceData).catch((e) => console.error("Client invoice email error:", e));
-      sendAdminOrderAlert(orderInvoiceData).catch((e) => console.error("Admin alert error:", e));
+      const invData = buildInvoiceData("payment_submitted", cleanUtr);
+      sendInvoiceEmail(invData).catch(() => {});
+      sendAdminOrderAlert(invData).catch(() => {});
 
-      setOutcomeStatus("payment_submitted");
-      setYoupiStatusMessage("");
-
+      setUtrNumber(cleanUtr);
+      setStatusMessage(
+        `Your UPI reference (${cleanUtr}) has been recorded safely. We're verifying it against official bank records and will email your Tax Invoice to ${form.email.trim()}.`
+      );
       toast({
         title: "Payment Reference Submitted!",
-        description: `UTR ${cleanUtr} recorded. We will verify and email your official invoice to ${form.email}.`,
+        description: `UTR ${cleanUtr} recorded for Order ${currentOrderId}.`,
       });
-
       setStep("confirmed");
     } catch (err) {
-      console.error("Error submitting payment reference:", err);
-      setStep("confirmed");
+      console.error("UTR submit error:", err);
+      toast({ title: "Could not submit UTR. Please try again.", variant: "destructive" });
     } finally {
       setLoading(false);
     }
@@ -472,398 +390,382 @@ const OrderDialog = ({ open, onOpenChange, plan }: OrderDialogProps) => {
   const handleCopyUpi = () => {
     navigator.clipboard.writeText(CONTACT_INFO.upi.id);
     setCopiedUpi(true);
-    toast({ title: "UPI ID copied to clipboard!" });
+    toast({ title: "UPI ID copied!" });
     setTimeout(() => setCopiedUpi(false), 2000);
   };
 
   const handleCopyOrderId = () => {
     navigator.clipboard.writeText(currentOrderId);
     setCopiedId(true);
-    toast({ title: "Order ID copied to clipboard!" });
+    toast({ title: "Order ID copied!" });
     setTimeout(() => setCopiedId(false), 2000);
   };
 
   const handleClose = (val: boolean) => {
-    // Prevent accidental dialog teardown while YouPI-PG modal iframe is open
-    if (!val && youpiModalOpen) return;
     if (!val) {
       setStep("form");
+      setMethodChoice("UPI");
       setCopiedUpi(false);
       setCopiedId(false);
       setUtrNumber("");
-      setYoupiCheckoutUrl("");
-      setYoupiPaymentId("");
-      setYoupiStatusMessage("");
+      setUtrError("");
+      setStatusMessage("");
       setOutcomeStatus("payment_submitted");
-      setYoupiModalOpen(false);
-      handledOutcomeRef.current = false;
+      setLiveObserverState("listening");
     }
     onOpenChange(val);
   };
 
-  // UPI intent link with exact amount, payee, and order note (manual fallback)
   const upiIntentUrl = plan
-    ? `upi://pay?pa=${CONTACT_INFO.upi.id}&pn=${encodeURIComponent(CONTACT_INFO.upi.name)}&am=${plan.amount}&tn=${encodeURIComponent(`Axenova Order ${currentOrderId}`)}&cu=INR`
+    ? `upi://pay?pa=${CONTACT_INFO.upi.id}&pn=${encodeURIComponent(CONTACT_INFO.upi.name)}&am=${plan.amount.toFixed(
+        2
+      )}&tn=${encodeURIComponent(`Axenova ${currentOrderId}`)}&cu=INR`
     : "";
 
-  // Dynamic QR code generated with exact amount and order reference (manual fallback)
   const dynamicQrCodeUrl = upiIntentUrl
     ? `https://api.qrserver.com/v1/create-qr-code/?size=260x260&data=${encodeURIComponent(upiIntentUrl)}&margin=8`
     : "";
 
   const isCodOrder = outcomeStatus === "cod_placed";
+  const isVerifiedOrder = outcomeStatus === "verified" || outcomeStatus === "paid";
+  const isObservedOrder = outcomeStatus === "observed_success";
+
   const whatsappMessage = isCodOrder
-    ? `Hi Axenova Digital! I placed a *COD Order* for the *${plan?.name} Plan* (${plan?.price}).
+    ? `Hi Axenova Digital! I placed a *Pay Later / COD Order* for the *${plan?.name} Plan* (${plan?.price}).\n\n*Order ID:* ${currentOrderId}\n*Name:* ${form.name.trim()}\n*Phone:* ${form.phone.trim()}\n*Email:* ${form.email.trim()}\n${form.requirements.trim() ? `*Requirements:* ${form.requirements.trim()}\n` : ""}\nPlease confirm my order.`
+    : `Hi Axenova Digital! I have completed the UPI payment for the *${plan?.name} Plan* (${plan?.price}).\n\n*Order ID:* ${currentOrderId}\n*Name:* ${form.name.trim()}\n*Phone:* ${form.phone.trim()}\n*Email:* ${form.email.trim()}\n*UPI UTR / Ref No:* ${utrNumber.trim() || "Paid via UPI"}\n${form.requirements.trim() ? `*Requirements:* ${form.requirements.trim()}\n` : ""}\nHere is my payment confirmation screenshot. Please verify and send my tax invoice.`;
 
-*Order Details:*
-• Order ID: ${currentOrderId}
-• Name: ${form.name.trim()}
-• Phone: ${form.phone.trim()}
-• Email: ${form.email.trim()}
-${form.requirements.trim() ? `• Requirements: ${form.requirements.trim()}` : ""}
-
-Please confirm my order and let me know the next steps.`
-    : `Hi Axenova Digital! I have completed the UPI payment for the *${plan?.name} Plan* (${plan?.price}).
-
-*Order Details:*
-• Order ID: ${currentOrderId}
-${youpiPaymentId ? `• YouPI Payment ID: ${youpiPaymentId}` : ""}
-• Name: ${form.name.trim()}
-• Phone: ${form.phone.trim()}
-• Email: ${form.email.trim()}
-• UPI UTR / Ref No: ${utrNumber.trim() || "Paid via YouPI-PG"}
-${form.requirements.trim() ? `• Requirements: ${form.requirements.trim()}` : ""}
-
-Here is my payment confirmation screenshot. Please verify and send my tax invoice.`;
-
-  const statusBadgeLabel =
-    outcomeStatus === "cod_placed"
-      ? "● COD Order Placed"
-      : outcomeStatus === "observed_success"
-      ? "● Alert Observed (Reconciling)"
-      : "● Verification in Progress";
+  const displayAmount = plan ? `₹${Number(plan.amount).toLocaleString("en-IN")}.00` : "₹0.00";
 
   return (
-    <Dialog open={open} onOpenChange={handleClose} modal={!youpiModalOpen}>
-      <DialogContent
-        className={`glass border-border sm:max-w-md max-h-[92vh] overflow-y-auto ${
-          youpiModalOpen ? "hidden" : ""
-        }`}
-        onPointerDownOutside={(e) => {
-          if (youpiModalOpen) e.preventDefault();
-        }}
-        onInteractOutside={(e) => {
-          if (youpiModalOpen) e.preventDefault();
-        }}
-        onEscapeKeyDown={(e) => {
-          if (youpiModalOpen) e.preventDefault();
-        }}
-      >
-        {step === "form" && (
-          <>
-            <DialogHeader>
-              <DialogTitle className="text-xl">Order {plan?.name} Plan</DialogTitle>
-              <DialogDescription className="text-muted-foreground">
-                {plan?.price} • Zero-fee UPI checkout powered by YouPI-PG
-              </DialogDescription>
-            </DialogHeader>
+    <Dialog open={open} onOpenChange={handleClose}>
+      <DialogContent className="p-0 gap-0 overflow-hidden border border-border/70 bg-background sm:max-w-[780px] w-[96vw] max-h-[94vh] rounded-2xl shadow-2xl [&>button]:hidden">
+        <div className="grid md:grid-cols-[270px_1fr] max-h-[94vh] overflow-y-auto md:overflow-hidden">
+          {/* ========================================================== */}
+          {/* LEFT BRANDED SIDEBAR (YouPI-PG style, 100% serverless!)    */}
+          {/* ========================================================== */}
+          <div className="relative bg-gradient-to-b from-[#6d28d9] via-[#5b21b6] to-[#4c1d95] text-white p-5 sm:p-6 flex flex-col justify-between overflow-hidden">
+            {/* Subtle glow accents */}
+            <div className="absolute -top-16 -right-16 w-44 h-44 rounded-full bg-white/10 blur-2xl pointer-events-none" />
+            <div className="absolute -bottom-16 -left-16 w-44 h-44 rounded-full bg-fuchsia-400/20 blur-2xl pointer-events-none" />
 
-            <form onSubmit={handleProceedToPayment} className="space-y-3.5 mt-2">
-              <Input
-                placeholder="Full Name"
-                value={form.name}
-                onChange={(e) => handleChange("name", e.target.value)}
-                maxLength={100}
-                className="bg-secondary/50 border-border text-base sm:text-sm h-11"
-                required
-              />
-              <Input
-                type="email"
-                placeholder="Email Address (Official invoice will be sent here)"
-                value={form.email}
-                onChange={(e) => handleChange("email", e.target.value)}
-                maxLength={255}
-                className="bg-secondary/50 border-border text-base sm:text-sm h-11"
-                required
-              />
-              <Input
-                type="tel"
-                placeholder="Phone Number (10 digits)"
-                value={form.phone}
-                onChange={(e) => handleChange("phone", e.target.value.replace(/\D/g, "").slice(0, 10))}
-                className="bg-secondary/50 border-border text-base sm:text-sm h-11"
-                required
-              />
-              <Textarea
-                placeholder="Project Requirements / Any specific notes (optional)"
-                value={form.requirements}
-                onChange={(e) => handleChange("requirements", e.target.value)}
-                maxLength={1000}
-                rows={3}
-                className="bg-secondary/50 border-border resize-none text-base sm:text-sm"
-              />
-
-              {YOUPI_CONFIG.enableCod && (
-                <div className="grid grid-cols-2 gap-2 pt-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setYoupiMethod(YOUPI_CONFIG.defaultMethod === "COD" ? "UPI" : YOUPI_CONFIG.defaultMethod)}
-                    className={`flex items-center justify-center gap-1.5 rounded-xl border p-2.5 text-xs font-semibold transition-all ${
-                      youpiMethod !== "COD"
-                        ? "border-primary bg-primary/10 text-primary"
-                        : "border-border/60 bg-secondary/40 text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    <Zap size={14} /> Instant UPI
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setYoupiMethod("COD")}
-                    className={`flex items-center justify-center gap-1.5 rounded-xl border p-2.5 text-xs font-semibold transition-all ${
-                      youpiMethod === "COD"
-                        ? "border-primary bg-primary/10 text-primary"
-                        : "border-border/60 bg-secondary/40 text-muted-foreground hover:text-foreground"
-                    }`}
-                  >
-                    <Banknote size={14} /> Cash on Delivery
-                  </button>
-                </div>
-              )}
-
-              <Button variant="hero" className="w-full h-11 font-bold shadow-lg" type="submit" disabled={loading}>
-                {loading ? (
-                  <>
-                    <Loader2 size={16} className="mr-2 animate-spin" /> Creating Order...
-                  </>
-                ) : (
-                  <>
-                    Proceed to Payment <ArrowRight size={16} className="ml-1.5" />
-                  </>
-                )}
-              </Button>
-
-              <p className="text-xs text-muted-foreground text-center flex items-center justify-center gap-1 pt-1">
-                <ShieldCheck size={14} className="text-accent" />
-                0% Gateway Fee • YouPI-PG &amp; Direct UPI • Tax Invoice
-              </p>
-            </form>
-          </>
-        )}
-
-        {step === "payment" && (
-          <div className="flex flex-col items-center text-center py-1 animate-fade-in">
-            {/* Header / Order ID */}
-            <div className="w-full pb-3 border-b border-border/50 mb-3 flex items-center justify-between text-left">
-              <div>
-                <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">
-                  Your Order ID
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <span className="font-mono font-bold text-sm text-primary">{currentOrderId}</span>
-                  <button
-                    type="button"
-                    onClick={handleCopyOrderId}
-                    className="text-muted-foreground hover:text-foreground transition-colors p-1"
-                    title="Copy Order ID"
-                  >
-                    {copiedId ? <CheckCircle2 size={13} className="text-accent" /> : <Copy size={13} />}
-                  </button>
-                </div>
-              </div>
-              <div className="text-right">
-                <span className="text-[11px] uppercase tracking-wider text-muted-foreground font-semibold">
-                  Amount to Pay
-                </span>
-                <div className="font-extrabold text-base text-foreground font-outfit">{plan?.price}</div>
-              </div>
-            </div>
-
-            {/* Mode Switcher */}
-            <div className="w-full grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-secondary/50 border border-border/60 mb-3">
-              <button
-                type="button"
-                onClick={() => setPaymentMode("youpi")}
-                className={`py-1.5 px-2.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
-                  paymentMode === "youpi"
-                    ? "bg-primary text-primary-foreground shadow-sm"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                <Zap size={13} /> YouPI-PG
-              </button>
-              <button
-                type="button"
-                onClick={() => setPaymentMode("manual_upi")}
-                className={`py-1.5 px-2.5 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 transition-all ${
-                  paymentMode === "manual_upi"
-                    ? "bg-primary text-primary-foreground shadow-sm"
-                    : "text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                <QrCode size={13} /> Direct UPI QR
-              </button>
-            </div>
-
-            {paymentMode === "youpi" ? (
-              <div className="w-full space-y-3 py-2">
-                <div className="p-4 rounded-2xl bg-secondary/40 border border-border/70 text-left space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-foreground flex items-center gap-1.5">
-                      <Zap size={14} className="text-primary" />
-                      YouPI-PG Secure Checkout
-                    </span>
-                    <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-accent/15 text-accent border border-accent/25">
-                      0% Fee
-                    </span>
+            <div className="relative z-10 space-y-5">
+              {/* Brand header */}
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-white/15 backdrop-blur border border-white/25 flex items-center justify-center font-extrabold text-lg shadow-inner">
+                    A
                   </div>
-                  <p className="text-[11px] text-muted-foreground leading-relaxed">
-                    Opens the self-hosted YouPI-PG checkout modal with dynamic UPI QR, WhatsApp OTP auth, and automated payment observation.
-                  </p>
-                  {youpiPaymentId && (
-                    <div className="text-[10px] font-mono text-muted-foreground pt-1 border-t border-border/40 break-all">
-                      Session ID: {youpiPaymentId}
+                  <div>
+                    <div className="font-bold text-sm leading-tight tracking-tight">Axenova Digital</div>
+                    <div className="inline-flex items-center gap-1 mt-0.5 text-[10px] font-semibold bg-emerald-400/20 text-emerald-100 border border-emerald-300/30 px-2 py-0.5 rounded-full">
+                      <BadgeCheck size={11} /> Verified UPI Checkout
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleClose(false)}
+                  className="md:hidden w-8 h-8 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center transition-colors"
+                  aria-label="Close"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              {/* Price Summary Card */}
+              <div className="rounded-xl bg-white text-slate-900 p-4 shadow-lg">
+                <div className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                  Price Summary
+                </div>
+                <div className="text-2xl font-extrabold mt-0.5 tracking-tight font-outfit">
+                  {displayAmount}
+                </div>
+                <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-600 pt-1.5 border-t border-slate-100">
+                  <span className="font-semibold truncate">{plan?.name} Plan</span>
+                  <span className="text-emerald-600 font-bold shrink-0">0% Fee</span>
+                </div>
+              </div>
+
+              {/* Order & Customer info chip */}
+              {currentOrderId ? (
+                <div className="rounded-xl bg-white/10 backdrop-blur border border-white/15 p-3 text-xs space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-white/70 text-[10px] uppercase tracking-wider font-semibold">Order ID</span>
+                    <button
+                      type="button"
+                      onClick={handleCopyOrderId}
+                      className="font-mono font-bold text-white flex items-center gap-1 hover:text-emerald-200 transition-colors"
+                    >
+                      {currentOrderId}
+                      {copiedId ? <CheckCircle2 size={12} className="text-emerald-300" /> : <Copy size={12} />}
+                    </button>
+                  </div>
+                  {form.name.trim() && (
+                    <div className="flex items-center justify-between text-[11px] text-white/85 pt-1 border-t border-white/10">
+                      <span className="truncate">{form.name.trim()}</span>
+                      <span className="text-white/70 shrink-0 ml-2">{form.phone.trim()}</span>
                     </div>
                   )}
                 </div>
+              ) : (
+                <div className="rounded-xl bg-white/10 backdrop-blur border border-white/15 p-3 text-[11px] text-white/90 flex items-center gap-2">
+                  <Zap size={15} className="text-amber-300 shrink-0" />
+                  <span>Direct-to-bank UPI transfer with instant official Tax Invoice.</span>
+                </div>
+              )}
 
-                {youpiConfigured === false && (
-                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-amber-300 text-[11px] flex items-start gap-2 text-left">
-                    <AlertTriangle size={15} className="shrink-0 mt-0.5" />
-                    <span>
-                      YouPI-PG server credentials are not configured yet on this deployment. Switch to{" "}
-                      <button
-                        type="button"
-                        onClick={() => setPaymentMode("manual_upi")}
-                        className="underline font-bold"
-                      >
-                        Direct UPI QR
-                      </button>{" "}
-                      to pay right now, or set <code className="font-mono">YOUPI_API_URL</code>,{" "}
-                      <code className="font-mono">YOUPI_MERCHANT_ID</code>, and{" "}
-                      <code className="font-mono">YOUPI_MERCHANT_API_KEY</code> in Netlify.
-                    </span>
-                  </div>
-                )}
-
-                <Button
-                  type="button"
-                  variant="hero"
-                  className="w-full h-11 font-bold shadow-lg gap-2"
-                  disabled={launchingYoupi}
-                  onClick={() => launchYoupiSession(currentOrderId, currentInvoiceNo, youpiMethod)}
-                >
-                  {launchingYoupi ? (
-                    <>
-                      <Loader2 size={16} className="animate-spin" /> Launching YouPI-PG...
-                    </>
-                  ) : (
-                    <>
-                      <Zap size={16} />
-                      {youpiCheckoutUrl ? "Re-open YouPI-PG Checkout" : `Pay ${plan?.price} via YouPI-PG`}
-                    </>
-                  )}
-                </Button>
-
-                {youpiCheckoutUrl && (
-                  <div className="grid grid-cols-2 gap-2">
-                    <a
-                      href={youpiCheckoutUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-secondary/70 hover:bg-secondary border border-border/70 text-xs font-semibold text-foreground transition-colors"
-                    >
-                      <ExternalLink size={13} /> Open Tab
-                    </a>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="h-auto py-2.5 text-xs font-semibold"
-                      onClick={handleRefreshYoupiStatus}
-                      disabled={loading}
-                    >
-                      {loading ? <Loader2 size={13} className="animate-spin mr-1" /> : null}
-                      Check Status
-                    </Button>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <>
-                {/* Dynamic QR Code Card */}
-                <div className="relative p-3 bg-white rounded-2xl border shadow-md flex flex-col items-center mb-3">
-                  <img
-                    src={dynamicQrCodeUrl}
-                    alt="UPI Payment QR Code"
-                    className="w-44 h-44 sm:w-48 sm:h-48 object-contain"
-                    loading="eager"
-                  />
-                  <span className="text-[11px] font-semibold text-gray-700 mt-1.5 flex items-center gap-1">
-                    <QrCode size={13} className="text-blue-600" /> Scan with GPay, PhonePe, Paytm, BHIM
+              {/* Live status indicator on payment step */}
+              {step === "payment" && (
+                <div className="rounded-xl bg-black/20 border border-white/15 p-3 text-[11px] flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <Radio size={13} className="text-emerald-300 animate-pulse" />
+                    {liveObserverState === "verified"
+                      ? "Payment Verified"
+                      : liveObserverState === "observed"
+                      ? "Credit Alert Detected"
+                      : "Awaiting UPI Payment"}
                   </span>
+                  <span className="font-mono font-bold text-amber-200">{formatCountdown(secondsLeft)}</span>
+                </div>
+              )}
+            </div>
+
+            {/* Footer security line */}
+            <div className="relative z-10 mt-6 pt-4 border-t border-white/15 flex items-center gap-1.5 text-[10px] text-white/75">
+              <Lock size={11} />
+              <span>Always-on Direct UPI · Official Tax Invoice</span>
+            </div>
+          </div>
+
+          {/* ========================================================== */}
+          {/* RIGHT INTERACTIVE CHECKOUT PANEL                           */}
+          {/* ========================================================== */}
+          <div className="p-5 sm:p-6 bg-card text-card-foreground relative flex flex-col max-h-[85vh] md:max-h-[92vh] overflow-y-auto">
+            {/* Desktop close button */}
+            <button
+              type="button"
+              onClick={() => handleClose(false)}
+              className="hidden md:flex absolute top-4 right-4 w-8 h-8 rounded-full bg-secondary hover:bg-secondary/80 items-center justify-center text-muted-foreground hover:text-foreground transition-colors"
+              aria-label="Close"
+            >
+              <X size={16} />
+            </button>
+
+            {/* Accessible titles */}
+            <DialogTitle className="sr-only">Order {plan?.name} Plan</DialogTitle>
+            <DialogDescription className="sr-only">
+              Zero-fee direct UPI checkout for Axenova Digital
+            </DialogDescription>
+
+            {/* STEP 1: CUSTOMER DETAILS & METHOD */}
+            {step === "form" && (
+              <div className="space-y-4">
+                <div className="pr-8">
+                  <h3 className="text-lg font-extrabold font-outfit text-foreground">
+                    Customer Details
+                  </h3>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    Enter your details to generate your dynamic UPI QR &amp; Tax Invoice
+                  </p>
                 </div>
 
-                {/* UPI ID Copy Bar */}
-                <div className="w-full flex items-center justify-between p-2.5 px-3 rounded-xl bg-secondary/60 border border-border/70 mb-2.5 text-xs">
-                  <div className="flex flex-col text-left">
-                    <span className="text-[10px] text-muted-foreground">UPI ID:</span>
-                    <span className="font-mono font-bold text-foreground select-all">{CONTACT_INFO.upi.id}</span>
+                <form onSubmit={handleProceed} className="space-y-3">
+                  <Input
+                    placeholder="Full Name"
+                    value={form.name}
+                    onChange={(e) => handleChange("name", e.target.value)}
+                    maxLength={100}
+                    className="bg-secondary/40 border-border text-sm h-10"
+                    required
+                  />
+                  <Input
+                    type="email"
+                    placeholder="Email Address (invoice delivery)"
+                    value={form.email}
+                    onChange={(e) => handleChange("email", e.target.value)}
+                    maxLength={255}
+                    className="bg-secondary/40 border-border text-sm h-10"
+                    required
+                  />
+                  <Input
+                    type="tel"
+                    placeholder="10-Digit Mobile / WhatsApp Number"
+                    value={form.phone}
+                    onChange={(e) => handleChange("phone", e.target.value.replace(/\D/g, "").slice(0, 10))}
+                    className="bg-secondary/40 border-border text-sm h-10"
+                    required
+                  />
+                  <Textarea
+                    placeholder="Project requirements or notes (optional)"
+                    value={form.requirements}
+                    onChange={(e) => handleChange("requirements", e.target.value)}
+                    maxLength={1000}
+                    rows={2}
+                    className="bg-secondary/40 border-border resize-none text-sm"
+                  />
+
+                  {/* Payment Method Selector */}
+                  <div className="pt-1">
+                    <span className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wider block mb-1.5">
+                      Choose Payment Method
+                    </span>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setMethodChoice("UPI")}
+                        className={`flex items-center justify-center gap-1.5 rounded-xl border p-2.5 text-xs font-bold transition-all ${
+                          methodChoice === "UPI"
+                            ? "border-primary bg-primary/10 text-primary ring-1 ring-primary/30"
+                            : "border-border bg-secondary/30 text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        <QrCode size={14} /> Instant UPI (0% Fee)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMethodChoice("COD")}
+                        className={`flex items-center justify-center gap-1.5 rounded-xl border p-2.5 text-xs font-bold transition-all ${
+                          methodChoice === "COD"
+                            ? "border-primary bg-primary/10 text-primary ring-1 ring-primary/30"
+                            : "border-border bg-secondary/30 text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        <Banknote size={14} /> Pay Later / COD
+                      </button>
+                    </div>
                   </div>
+
                   <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={handleCopyUpi}
-                    className="h-8 text-xs font-semibold shrink-0 gap-1"
+                    variant="hero"
+                    className="w-full h-11 font-bold shadow-lg mt-1"
+                    type="submit"
+                    disabled={loading}
                   >
-                    {copiedUpi ? (
+                    {loading ? (
                       <>
-                        <CheckCircle2 size={13} className="text-accent" /> Copied
+                        <Loader2 size={16} className="mr-2 animate-spin" /> Generating Order...
+                      </>
+                    ) : methodChoice === "COD" ? (
+                      <>
+                        Place Pay Later Order <ArrowRight size={16} className="ml-1.5" />
                       </>
                     ) : (
                       <>
-                        <Copy size={13} /> Copy ID
+                        Continue to UPI QR <ArrowRight size={16} className="ml-1.5" />
                       </>
                     )}
                   </Button>
+
+                  <p className="text-[11px] text-muted-foreground text-center flex items-center justify-center gap-1 pt-0.5">
+                    <ShieldCheck size={13} className="text-accent" />
+                    Direct bank transfer · Duplicate-UTR protected · Instant invoice
+                  </p>
+                </form>
+              </div>
+            )}
+
+            {/* STEP 2: DYNAMIC UPI QR + APP LAUNCH + UTR CLAIM */}
+            {step === "payment" && (
+              <div className="space-y-3 animate-fade-in">
+                <div className="pr-8">
+                  <h3 className="text-lg font-extrabold font-outfit text-foreground">
+                    Scan &amp; Pay with UPI
+                  </h3>
+                  <p className="text-xs text-muted-foreground mt-0.5">
+                    Pay <strong>{displayAmount}</strong> using any UPI app, then enter your 12-digit UTR below
+                  </p>
                 </div>
 
-                {/* Mobile direct UPI App launcher */}
-                <a
-                  href={upiIntentUrl}
-                  className="w-full flex items-center justify-center gap-2 p-2.5 rounded-xl bg-primary/10 hover:bg-primary/20 text-primary border border-primary/25 text-xs font-bold mb-3.5 transition-colors active:scale-98"
-                >
-                  <Smartphone size={15} />
-                  Tap to Pay ₹{plan?.amount} via UPI App
-                </a>
+                {/* QR + UPI ID Row */}
+                <div className="flex flex-col sm:flex-row items-center gap-3.5 p-3.5 rounded-2xl bg-secondary/30 border border-border/70">
+                  <div className="p-2 bg-white rounded-xl border shadow-sm shrink-0">
+                    <img
+                      src={dynamicQrCodeUrl}
+                      alt="UPI Payment QR Code"
+                      className="w-36 h-36 sm:w-32 sm:h-32 object-contain"
+                      loading="eager"
+                    />
+                  </div>
+                  <div className="flex-1 w-full space-y-2.5 text-center sm:text-left">
+                    <div className="text-[11px] text-muted-foreground font-medium">
+                      GPay · PhonePe · Paytm · BHIM · Cred
+                    </div>
 
-                {/* UTR / UPI Reference Submission Form */}
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-background border border-border/80">
+                      <div className="text-left min-w-0">
+                        <span className="text-[9px] uppercase tracking-wider text-muted-foreground block font-semibold">
+                          UPI ID
+                        </span>
+                        <span className="font-mono font-bold text-xs text-foreground select-all truncate block">
+                          {CONTACT_INFO.upi.id}
+                        </span>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={handleCopyUpi}
+                        className="h-7 px-2.5 text-[11px] font-semibold shrink-0 gap-1"
+                      >
+                        {copiedUpi ? (
+                          <>
+                            <CheckCircle2 size={12} className="text-accent" /> Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy size={12} /> Copy
+                          </>
+                        )}
+                      </Button>
+                    </div>
+
+                    <a
+                      href={upiIntentUrl}
+                      className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-primary/15 hover:bg-primary/25 text-primary border border-primary/25 text-xs font-bold transition-colors"
+                    >
+                      <Smartphone size={14} />
+                      Open UPI App ({plan?.price})
+                    </a>
+                  </div>
+                </div>
+
+                {/* UTR Verification Form */}
                 <form
-                  onSubmit={handleVerifyAndSubmit}
-                  className="w-full space-y-2.5 p-3.5 rounded-2xl bg-secondary/40 border border-border/70 text-left mb-3"
+                  onSubmit={handleSubmitUtr}
+                  className="space-y-2.5 p-3.5 rounded-2xl bg-secondary/40 border border-border/70"
                 >
                   <div className="flex items-center justify-between">
                     <label className="text-xs font-bold text-foreground flex items-center gap-1.5">
-                      <Sparkles size={14} className="text-primary" />
-                      Enter 12-Digit UPI Reference (UTR)
+                      <Sparkles size={13} className="text-primary" />
+                      Enter 12-Digit UPI Ref / UTR
                     </label>
                     <span className="text-[10px] text-accent font-semibold flex items-center gap-0.5">
-                      <ShieldCheck size={12} /> Secure Verification
+                      <ShieldCheck size={12} /> Protected
                     </span>
                   </div>
 
                   <Input
                     type="text"
-                    placeholder="e.g. 423984719283 (12-digit UTR)"
+                    placeholder="e.g. 423984719283"
                     value={utrNumber}
-                    onChange={(e) => setUtrNumber(e.target.value.replace(/[^a-zA-Z0-9]/g, "").slice(0, 20))}
-                    className="bg-background border-border text-sm font-mono tracking-wider h-10"
+                    onChange={(e) => {
+                      setUtrError("");
+                      setUtrNumber(e.target.value.replace(/[^a-zA-Z0-9]/g, "").slice(0, 22));
+                    }}
+                    className={`bg-background border-border text-sm font-mono tracking-wider h-10 ${
+                      utrError ? "border-destructive ring-1 ring-destructive/40" : ""
+                    }`}
                     required
                   />
 
+                  {utrError && (
+                    <p className="text-[11px] text-destructive font-medium">{utrError}</p>
+                  )}
+
                   <p className="text-[11px] text-muted-foreground flex items-start gap-1">
-                    <HelpCircle size={13} className="shrink-0 mt-0.5 text-primary" />
+                    <HelpCircle size={12} className="shrink-0 mt-0.5 text-primary" />
                     <span>
-                      Found in your UPI app transaction receipt as <strong>UPI Ref No. / UTR / Txn ID</strong>.
+                      Found on your UPI payment receipt as <strong>UPI Ref No. / UTR / RRN</strong>.
                     </span>
                   </p>
 
@@ -875,189 +777,192 @@ Here is my payment confirmation screenshot. Please verify and send my tax invoic
                   >
                     {loading ? (
                       <>
-                        <Loader2 size={14} className="animate-spin" /> Submitting Payment Reference...
+                        <Loader2 size={14} className="animate-spin" /> Submitting Reference...
                       </>
                     ) : (
                       <>
-                        <ShieldCheck size={15} /> Submit for Verification
+                        <ShieldCheck size={15} /> I Have Paid — Submit UTR
                       </>
                     )}
                   </Button>
                 </form>
-              </>
+
+                <div className="flex items-center justify-between pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setStep("form")}
+                    className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1 transition-colors"
+                  >
+                    <ArrowLeft size={13} /> Edit Details
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleClose(false)}
+                    className="text-xs text-muted-foreground hover:text-foreground transition-colors"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
             )}
 
-            <div className="flex items-center justify-between w-full mt-2">
-              <button
-                type="button"
-                onClick={() => setStep("form")}
-                className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1 transition-colors"
-              >
-                <ArrowLeft size={13} /> Edit Details
-              </button>
-              <button
-                type="button"
-                onClick={() => handleClose(false)}
-                className="text-xs text-muted-foreground hover:text-foreground transition-colors"
-              >
-                Close
-              </button>
-            </div>
-          </div>
-        )}
+            {/* STEP 3: CONFIRMED / VERIFYING */}
+            {step === "confirmed" && (
+              <div className="flex flex-col items-center text-center py-2 space-y-3.5 animate-fade-in">
+                <div
+                  className={`w-14 h-14 rounded-full border-2 flex items-center justify-center shadow-lg ${
+                    isVerifiedOrder
+                      ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-400"
+                      : isObservedOrder
+                      ? "bg-sky-500/15 border-sky-500/40 text-sky-400"
+                      : isCodOrder
+                      ? "bg-indigo-500/15 border-indigo-500/40 text-indigo-400"
+                      : "bg-amber-500/15 border-amber-500/40 text-amber-400"
+                  }`}
+                >
+                  {isVerifiedOrder ? (
+                    <CheckCircle2 size={32} />
+                  ) : isCodOrder ? (
+                    <Banknote size={30} />
+                  ) : (
+                    <Clock size={30} />
+                  )}
+                </div>
 
-        {step === "confirmed" && (
-          <div className="flex flex-col items-center text-center py-3 animate-fade-in space-y-4">
-            <div className="w-16 h-16 rounded-full bg-amber-500/15 border-2 border-amber-500/30 flex items-center justify-center text-amber-400 shadow-lg shadow-amber-500/10">
-              {isCodOrder ? <Banknote size={34} /> : <Clock size={36} />}
-            </div>
+                <div>
+                  <h3 className="text-lg font-extrabold text-foreground font-outfit">
+                    {isVerifiedOrder
+                      ? "Payment Verified!"
+                      : isObservedOrder
+                      ? "Payment Alert Detected"
+                      : isCodOrder
+                      ? "Pay Later Order Placed"
+                      : "Payment Under Verification"}
+                  </h3>
+                  <p className="text-xs text-muted-foreground mt-1 max-w-sm mx-auto leading-relaxed">
+                    {statusMessage ||
+                      `Thank you, ${form.name}! Your order for the ${plan?.name} Plan has been recorded.`}
+                  </p>
+                </div>
 
-            <div>
-              <h3 className="text-xl font-extrabold text-foreground font-outfit">
-                {isCodOrder ? "COD Order Placed!" : "Payment Under Verification"}
-              </h3>
-              <p className="text-xs text-muted-foreground mt-1 max-w-xs mx-auto">
-                {youpiStatusMessage || (
-                  <>
-                    Thank you, <strong>{form.name}</strong>! Your payment reference for the{" "}
-                    <strong>{plan?.name} Plan</strong> has been received.
-                  </>
-                )}
-              </p>
-            </div>
+                {/* Summary Box */}
+                <div className="w-full p-3.5 rounded-2xl bg-secondary/40 border border-border/70 text-left space-y-2 text-xs">
+                  <div className="flex justify-between items-center pb-1.5 border-b border-border/50">
+                    <span className="text-muted-foreground">Order ID</span>
+                    <span className="font-mono font-bold text-primary">{currentOrderId}</span>
+                  </div>
+                  <div className="flex justify-between items-center pb-1.5 border-b border-border/50">
+                    <span className="text-muted-foreground">Amount</span>
+                    <span className="font-bold text-foreground">{plan?.price}</span>
+                  </div>
+                  {utrNumber && !isCodOrder && (
+                    <div className="flex justify-between items-center pb-1.5 border-b border-border/50">
+                      <span className="text-muted-foreground">UTR Reference</span>
+                      <span className="font-mono font-bold text-foreground">{utrNumber}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between items-center">
+                    <span className="text-muted-foreground">Status</span>
+                    <span
+                      className={`font-semibold px-2 py-0.5 rounded-full border text-[11px] ${
+                        isVerifiedOrder
+                          ? "text-emerald-400 bg-emerald-500/10 border-emerald-500/30"
+                          : isObservedOrder
+                          ? "text-sky-400 bg-sky-500/10 border-sky-500/30"
+                          : isCodOrder
+                          ? "text-indigo-400 bg-indigo-500/10 border-indigo-500/30"
+                          : "text-amber-400 bg-amber-500/10 border-amber-500/30"
+                      }`}
+                    >
+                      {isVerifiedOrder
+                        ? "● Verified & Paid"
+                        : isObservedOrder
+                        ? "● Alert Observed (Reconciling)"
+                        : isCodOrder
+                        ? "● Pay Later / COD"
+                        : "● Verification Pending"}
+                    </span>
+                  </div>
+                </div>
 
-            {/* Order Summary Box */}
-            <div className="w-full p-3.5 rounded-2xl bg-secondary/50 border border-border/70 text-left space-y-2 text-xs">
-              <div className="flex justify-between items-center pb-2 border-b border-border/50">
-                <span className="text-muted-foreground">Order ID:</span>
-                <span className="font-mono font-bold text-primary">{currentOrderId}</span>
-              </div>
-              {youpiPaymentId && (
-                <div className="flex justify-between items-center pb-2 border-b border-border/50">
-                  <span className="text-muted-foreground">YouPI Session:</span>
-                  <span className="font-mono text-[11px] text-foreground truncate max-w-[180px]" title={youpiPaymentId}>
-                    {youpiPaymentId}
+                {/* Email Notice */}
+                <div className="w-full p-3 rounded-xl bg-primary/10 border border-primary/20 text-[11px] text-primary flex items-start gap-2 text-left leading-relaxed">
+                  <Mail size={15} className="shrink-0 mt-0.5" />
+                  <span>
+                    {isVerifiedOrder ? (
+                      <>
+                        Your payment is confirmed! Download your official <strong>Tax Invoice PDF</strong> below anytime.
+                      </>
+                    ) : isCodOrder ? (
+                      <>
+                        We received your request and will reach out shortly on <strong>{form.phone}</strong>.
+                      </>
+                    ) : (
+                      <>
+                        Your official <strong>Tax Invoice PDF</strong> will be emailed to{" "}
+                        <strong className="underline">{form.email}</strong> after bank verification. You can also download a copy now.
+                      </>
+                    )}
                   </span>
                 </div>
-              )}
-              <div className="flex justify-between items-center pb-2 border-b border-border/50">
-                <span className="text-muted-foreground">Amount:</span>
-                <span className="font-bold text-foreground">{plan?.price}</span>
-              </div>
-              {utrNumber && (
-                <div className="flex justify-between items-center pb-2 border-b border-border/50">
-                  <span className="text-muted-foreground">Submitted UTR:</span>
-                  <span className="font-mono font-bold text-foreground">{utrNumber}</span>
+
+                {/* Actions */}
+                <div className="w-full space-y-2 pt-0.5">
+                  <div className="grid grid-cols-2 gap-2">
+                    <Button
+                      type="button"
+                      variant="hero"
+                      size="sm"
+                      className="w-full text-xs font-bold gap-1.5 shadow-md"
+                      onClick={() => {
+                        if (!plan) return;
+                        downloadInvoicePDF(buildInvoiceData(outcomeStatus));
+                        toast({
+                          title: "Invoice Downloaded!",
+                          description: `Saved as Axenova_Invoice_${currentOrderId}.pdf`,
+                        });
+                      }}
+                    >
+                      <Download size={14} /> Download PDF
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="w-full text-xs font-semibold gap-1.5"
+                      onClick={() => {
+                        if (!plan) return;
+                        openPrintableInvoice(buildInvoiceData(outcomeStatus));
+                      }}
+                    >
+                      <FileText size={14} /> View Invoice
+                    </Button>
+                  </div>
+
+                  <a
+                    href={getWhatsAppLink(whatsappMessage)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-[#25D366] hover:bg-[#20bd5a] text-white text-xs font-bold shadow-md shadow-[#25D366]/20 transition-all"
+                  >
+                    <MessageCircle size={15} />
+                    Send Confirmation on WhatsApp
+                    <ExternalLink size={13} className="opacity-80" />
+                  </a>
+
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="w-full text-xs text-muted-foreground hover:text-foreground"
+                    onClick={() => handleClose(false)}
+                  >
+                    Done / Close
+                  </Button>
                 </div>
-              )}
-              <div className="flex justify-between items-center">
-                <span className="text-muted-foreground">Status:</span>
-                <span className="font-semibold text-amber-400 bg-amber-500/10 px-2 py-0.5 rounded-full border border-amber-500/20 text-[11px]">
-                  {statusBadgeLabel}
-                </span>
               </div>
-            </div>
-
-            {/* Invoice Delivery Information Note */}
-            <div className="w-full p-3 rounded-xl bg-primary/10 border border-primary/20 text-[11px] text-primary flex items-start gap-2 text-left leading-relaxed">
-              <Mail size={16} className="shrink-0 mt-0.5" />
-              <span>
-                {isCodOrder ? (
-                  <>
-                    Your order acknowledgement has been sent to <strong className="underline">{form.email}</strong>. Our team will reach out shortly to confirm your project.
-                  </>
-                ) : (
-                  <>
-                    Our team is reconciling your payment against official bank records. Your official{" "}
-                    <strong>Tax Invoice PDF</strong> and project onboarding details will be emailed to{" "}
-                    <strong className="underline">{form.email}</strong> right after confirmation.
-                  </>
-                )}
-              </span>
-            </div>
-
-            {/* Actions */}
-            <div className="w-full space-y-2 pt-1">
-              <div className="grid grid-cols-2 gap-2">
-                <Button
-                  type="button"
-                  variant="hero"
-                  size="sm"
-                  className="w-full text-xs font-bold gap-1.5 shadow-md"
-                  onClick={() => {
-                    if (!plan) return;
-                    const invData: InvoiceData = {
-                      invoiceNo: currentInvoiceNo || generateInvoiceNumber(currentOrderId),
-                      orderId: currentOrderId,
-                      date: new Date().toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }),
-                      customerName: form.name.trim(),
-                      customerEmail: form.email.trim(),
-                      customerPhone: form.phone.trim(),
-                      planName: plan.name,
-                      amount: plan.amount,
-                      upiRef: utrNumber || (isCodOrder ? "COD" : "YouPI-PG"),
-                      status: outcomeStatus,
-                      requirements: form.requirements.trim(),
-                    };
-                    downloadInvoicePDF(invData);
-                    toast({
-                      title: "Invoice Downloaded!",
-                      description: `Saved as Axenova_Invoice_${currentOrderId}.pdf`,
-                    });
-                  }}
-                >
-                  <Download size={14} /> Download PDF
-                </Button>
-
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  className="w-full text-xs font-semibold gap-1.5 border-border/80"
-                  onClick={() => {
-                    if (!plan) return;
-                    const invData: InvoiceData = {
-                      invoiceNo: currentInvoiceNo || generateInvoiceNumber(currentOrderId),
-                      orderId: currentOrderId,
-                      date: new Date().toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" }),
-                      customerName: form.name.trim(),
-                      customerEmail: form.email.trim(),
-                      customerPhone: form.phone.trim(),
-                      planName: plan.name,
-                      amount: plan.amount,
-                      upiRef: utrNumber || (isCodOrder ? "COD" : "YouPI-PG"),
-                      status: outcomeStatus,
-                      requirements: form.requirements.trim(),
-                    };
-                    openPrintableInvoice(invData);
-                  }}
-                >
-                  <FileText size={14} /> View Invoice
-                </Button>
-              </div>
-
-              <a
-                href={getWhatsAppLink(whatsappMessage)}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="w-full flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-[#25D366] hover:bg-[#20bd5a] text-white text-xs font-bold shadow-md shadow-[#25D366]/20 transition-all active:scale-98"
-              >
-                <MessageCircle size={16} />
-                Send Confirmation on WhatsApp
-                <ExternalLink size={13} className="opacity-80" />
-              </a>
-
-              <Button
-                variant="ghost"
-                size="sm"
-                className="w-full text-xs text-muted-foreground hover:text-foreground"
-                onClick={() => handleClose(false)}
-              >
-                Done / Close
-              </Button>
-            </div>
+            )}
           </div>
-        )}
+        </div>
       </DialogContent>
     </Dialog>
   );

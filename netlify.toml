@@ -11,6 +11,21 @@
   node_bundler = "esbuild"
 
 [[redirects]]
+  from = "/api/upi/submit-utr"
+  to = "/.netlify/functions/upi-submit-utr"
+  status = 200
+
+[[redirects]]
+  from = "/api/upi/observer"
+  to = "/.netlify/functions/upi-observer"
+  status = 200
+
+[[redirects]]
+  from = "/api/upi/order-status"
+  to = "/.netlify/functions/upi-order-status"
+  status = 200
+
+[[redirects]]
   from = "/api/youpi/create-payment"
   to = "/.netlify/functions/youpi-create-payment"
   status = 200
