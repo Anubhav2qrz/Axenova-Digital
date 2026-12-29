@@ -2,6 +2,10 @@
   command = "npm run build"
   publish = "dist"
 
+[build.environment]
+  # Public non-secret URLs/config appear in the frontend bundle (real secrets remain scanned)
+  SECRETS_SCAN_OMIT_KEYS = "CUSTOMER_RETURN_URL,SUPABASE_URL,VITE_YOUPI_PORTAL_URL,VITE_YOUPI_CREATE_PAYMENT_URL,VITE_YOUPI_STATUS_URL,VITE_YOUPI_PAYMENT_METHOD,VITE_YOUPI_ENABLE_COD"
+
 [functions]
   directory = "netlify/functions"
   node_bundler = "esbuild"
