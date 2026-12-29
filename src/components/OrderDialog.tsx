@@ -193,7 +193,7 @@ const OrderDialog = ({ open, onOpenChange, plan }: OrderDialogProps) => {
     setLaunchingYoupi(false);
 
     if (!session.configured || !session.checkoutUrl) {
-      setYoupiConfigured(false);
+      setYoupiConfigured(Boolean(session.configured));
       setPaymentMode("manual_upi");
       if (session.error && session.configured) {
         toast({
